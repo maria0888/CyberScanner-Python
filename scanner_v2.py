@@ -1,90 +1,105 @@
 # -*- coding: utf-8 -*-
-import nmap
+"""CyberScanner: auditoria de rede com Nmap e relatório HTML.
+
+Uso:
+    python scanner_v2.py 192.168.0.0/24                 # descoberta de dispositivos
+    python scanner_v2.py 192.168.0.10 --ports 1-1024    # portas e serviços de um alvo
+    python scanner_v2.py 192.168.0.0/24 --saida relatorios/rede.html
+
+Use apenas em redes próprias ou com autorização.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import ipaddress
 import os
+import shutil
 import socket
 from datetime import datetime
+from pathlib import Path
 
-def executar_varredura_rede(rede):
-    # Caminho do motor Nmap
-    caminho_nmap = r'C:\Program Files (x86)\Nmap\nmap.exe'
-    
+import nmap
+
+WINDOWS_NMAP = r"C:\Program Files (x86)\Nmap\nmap.exe"
+
+
+def find_nmap() -> tuple[str, ...]:
+    found = shutil.which("nmap") or (WINDOWS_NMAP if os.path.exists(WINDOWS_NMAP) else None)
+    if not found:
+        raise SystemExit("Nmap não encontrado. Instale em https://nmap.org/download.html")
+    return (found,)
+
+
+def validate_target(target: str) -> str:
     try:
-        if not os.path.exists(caminho_nmap):
-            print(f"[!] ERRO: Nmap não encontrado em {caminho_nmap}")
-            return
+        net = ipaddress.ip_network(target, strict=False)
+    except ValueError:
+        raise SystemExit(f"Alvo inválido: {target}")
+    if net.num_addresses > 4096:
+        raise SystemExit("Faixa grande demais (máximo /20). Divida a varredura.")
+    return str(net) if net.num_addresses > 1 else str(net.network_address)
 
-        nm = nmap.PortScanner(nmap_search_path=(caminho_nmap,))
-        
-        print(f"\n" + "="*50)
-        print(f" AGENTE DE AUDITORIA DE REDE LOCAL")
-        print(f" Alvo: {rede}")
-        print(f" Inicio: {datetime.now().strftime('%H:%M:%S')}")
-        print("="*50)
-        print("[...] Varrendo a rede em busca de dispositivos ativos. Aguarde...")
 
-        # -sn: Host Discovery (vê quem está online sem escanear portas ainda, para ser rápido)
-        # Se quiser algo mais profundo em todos, use: '-sV -Pn'
-        nm.scan(hosts=rede, arguments='-sn')
+def hostname(ip: str) -> str:
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except (socket.herror, socket.gaierror, OSError):
+        return "-"
 
-        # Preparando o HTML
-        html = """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="UTF-8">
-            <style>
-                body { font-family: sans-serif; background: #1e1e2e; color: #cdd6f4; padding: 20px; }
-                .card { background: #313244; border-radius: 10px; padding: 20px; margin-bottom: 15px; border-left: 5px solid #89b4fa; }
-                h1 { color: #89b4fa; }
-                .ip { font-weight: bold; color: #fab387; }
-                .status { color: #a6e3a1; font-size: 0.9em; }
-                .footer { text-align: center; font-size: 0.8em; margin-top: 50px; color: #6c7086; }
-            </style>
-        </head>
-        <body>
-            <h1>🛡️ Dispositivos Encontrados na Rede</h1>
-        """
 
-        dispositivos_encontrados = 0
+def scan(target: str, ports: str | None) -> list[dict]:
+    nm = nmap.PortScanner(nmap_search_path=find_nmap())
+    args = f"-sV -p {ports}" if ports else "-sn"
+    nm.scan(hosts=target, arguments=args)
+    results = []
+    for host in sorted(nm.all_hosts(), key=lambda h: ipaddress.ip_address(h)):
+        services = []
+        for proto in nm[host].all_protocols():
+            for port, info in sorted(nm[host][proto].items()):
+                services.append({"port": port, "proto": proto, "state": info.get("state", ""),
+                                 "service": info.get("name", ""),
+                                 "version": " ".join(filter(None, [info.get("product"), info.get("version")]))})
+        results.append({"ip": host, "hostname": hostname(host), "state": nm[host].state(), "services": services})
+    return results
 
-        for host in nm.all_hosts():
-            dispositivos_encontrados += 1
-            status = nm[host].state()
-            
-            # Tenta descobrir o nome do dispositivo na rede
-            try:
-                nome_dispositivo = socket.gethostbyaddr(host)[0]
-            except:
-                nome_dispositivo = "Desconhecido"
 
-            print(f"[+] DISPOSITIVO: {host} | Nome: {nome_dispositivo} | Status: {status}")
-            
-            html += f"""
-            <div class="card">
-                <span class="ip">IP: {host}</span><br>
-                <span>Nome: {nome_dispositivo}</span><br>
-                <span class="status">Status: {status.upper()}</span>
-            </div>
-            """
+def render_html(target: str, results: list[dict], when: datetime) -> str:
+    esc = html.escape
+    cards = []
+    for h in results:
+        rows = "".join(f"<tr><td>{s['port']}/{esc(s['proto'])}</td><td>{esc(s['state'])}</td>"
+                       f"<td>{esc(s['service'])}</td><td>{esc(s['version'])}</td></tr>" for s in h["services"])
+        table = (f"<table><tr><th>Porta</th><th>Estado</th><th>Serviço</th><th>Versão</th></tr>{rows}</table>"
+                 if rows else "")
+        cards.append(f'<div class="card"><span class="ip">{esc(h["ip"])}</span> · {esc(h["hostname"])} · '
+                     f'<span class="up">{esc(h["state"].upper())}</span>{table}</div>')
+    return f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Auditoria de rede</title>
+<style>body{{font-family:sans-serif;background:#1e1e2e;color:#cdd6f4;padding:24px}}h1{{color:#89b4fa}}
+.card{{background:#313244;border-radius:10px;padding:16px;margin-bottom:12px;border-left:5px solid #89b4fa}}
+.ip{{font-weight:bold;color:#fab387}}.up{{color:#a6e3a1}}table{{width:100%;margin-top:10px;border-collapse:collapse}}
+td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid #45475a}}footer{{margin-top:30px;color:#6c7086}}</style></head>
+<body><h1>Auditoria de rede: {esc(target)}</h1><p>{when:%d/%m/%Y %H:%M} · {len(results)} dispositivo(s) ativo(s)</p>
+{"".join(cards)}<footer>Gerado por CyberScanner</footer></body></html>"""
 
-        html += f"""
-            <div class="footer">Total de dispositivos encontrados: {dispositivos_encontrados}</div>
-        </body>
-        </html>
-        """
 
-        with open("relatorio_rede.html", "w", encoding="utf-8") as f:
-            f.write(html)
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Auditoria de rede com Nmap")
+    ap.add_argument("alvo", help="IP ou faixa CIDR, ex.: 192.168.0.0/24")
+    ap.add_argument("--ports", help="portas para varrer serviços, ex.: 1-1024 ou 22,80,443")
+    ap.add_argument("--saida", default="relatorios/relatorio.html")
+    args = ap.parse_args()
 
-        print("="*50)
-        print(f"[OK] Varredura concluída! {dispositivos_encontrados} dispositivos detectados.")
-        print(f"[i] Relatório gerado: relatorio_rede.html")
+    target = validate_target(args.alvo)
+    print(f"[*] Varrendo {target} ...")
+    results = scan(target, args.ports)
+    for h in results:
+        print(f"[+] {h['ip']:<15} {h['hostname']:<30} {len(h['services'])} serviço(s)")
+    out = Path(args.saida)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_html(target, results, datetime.now()), encoding="utf-8")
+    print(f"[ok] {len(results)} dispositivo(s). Relatório: {out}")
 
-    except Exception as e:
-        print(f"[!] Erro crítico: {e}")
 
 if __name__ == "__main__":
-    # IMPORTANTE: Verifique se sua rede é 192.168.1.0 ou 192.168.0.0
-    # O /24 diz para o Nmap testar todos os finais de .1 até .254
-    minha_rede = "192.168.1.0/24" 
-    executar_varredura_rede(minha_rede)
+    main()
